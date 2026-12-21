@@ -1,0 +1,107 @@
+{
+  "input": "/Users/stavandesai/Desktop/iitb_test/data/Raspberry_Cam/Video_20FPS_CAM2_Rec_005.mp4",
+  "rotation_deg_cw": 180,
+  "method": "flow",
+  "frames": 16575,
+  "fps": 19.984195063780838,
+  "start_frame": 0,
+  "analysis_resolution": [
+    640,
+    360
+  ],
+  "smoothing_sigma_frames": 15.0,
+  "crop": 0.08,
+  "border_clamp": {
+    "frames_with_reduced_correction_percent": 11.25188536953243,
+    "min_correction_factor": 0.5778312683105468
+  },
+  "note": "displacements are in analysis-resolution pixels; 'before' uses the same centre zoom as 'after' so both are measured on identical fields of view.",
+  "before": {
+    "frames_measured": 16575,
+    "mean_interframe_displacement_px": 4.187673462065446,
+    "median_interframe_displacement_px": 4.066360712051392,
+    "std_dx_px": 3.093385727576957,
+    "std_dy_px": 1.7813659995607312,
+    "std_dtheta_deg": 0.16828103494974025,
+    "mean_abs_dx_px": 1.7337526623338937,
+    "mean_abs_dy_px": 1.3400564260008114,
+    "mean_abs_dtheta_deg": 0.11616616128546293,
+    "jitter_displacement_px": 1.4963281381886953,
+    "corner_trajectory_variance_px2": 32.87395122069382,
+    "common_mode_trajectory_variance_px2": 8.164579027245225,
+    "n_trajectory_windows": 553
+  },
+  "after": {
+    "frames_measured": 16575,
+    "mean_interframe_displacement_px": 3.747511692373688,
+    "median_interframe_displacement_px": 3.747772693634033,
+    "std_dx_px": 2.388682237670702,
+    "std_dy_px": 0.8082591541117677,
+    "std_dtheta_deg": 0.12888709566272682,
+    "mean_abs_dx_px": 1.1876030344484567,
+    "mean_abs_dy_px": 1.012337348261178,
+    "mean_abs_dtheta_deg": 0.0868692713977933,
+    "jitter_displacement_px": 0.548482904122808,
+    "corner_trajectory_variance_px2": 29.783906461368417,
+    "common_mode_trajectory_variance_px2": 2.0426513265758084,
+    "n_trajectory_windows": 553
+  },
+  "before_uncropped": {
+    "frames_measured": 16575,
+    "mean_interframe_displacement_px": 4.009162676479977,
+    "median_interframe_displacement_px": 4.017483949661255,
+    "std_dx_px": 2.6249836059092537,
+    "std_dy_px": 1.5104906353288077,
+    "std_dtheta_deg": 0.1609017861320225,
+    "mean_abs_dx_px": 1.4769180296079298,
+    "mean_abs_dy_px": 1.1780117797925327,
+    "mean_abs_dtheta_deg": 0.11014248018215636,
+    "jitter_displacement_px": 1.2560511642269454,
+    "corner_trajectory_variance_px2": 28.71345942775682,
+    "common_mode_trajectory_variance_px2": 5.672198727817983,
+    "n_trajectory_windows": 553
+  },
+  "reduction_percent": {
+    "mean_interframe_displacement_px": 10.510890442605358,
+    "jitter_displacement_px": 63.344744369590856,
+    "std_dx_px": 22.78097696074417,
+    "std_dy_px": 54.62700229424626,
+    "std_dtheta_deg": 23.4096131502751,
+    "corner_trajectory_variance_px2": 9.399675562517263,
+    "common_mode_trajectory_variance_px2": 74.98154748996274
+  },
+  "frame_log": {
+    "file": "/Users/stavandesai/Desktop/iitb_test/data/Raspberry_Cam/Frames_20FPS_CAM2_Rec_005.txt",
+    "entries": 16575,
+    "matches_video_frame_count": true,
+    "capture_duration_s": 829.4599999999991,
+    "mean_capture_fps": 19.98167482458469,
+    "interval_s": {
+      "median": 0.05000000000291038,
+      "min": 0.01999999999679858,
+      "max": 0.42000000000552973
+    },
+    "dropped_frame_gaps": [
+      {
+        "after_frame": 5,
+        "time_s": 0.26000000000203727,
+        "gap_s": 0.09999999999854481
+      },
+      {
+        "after_frame": 3378,
+        "time_s": 168.98999999999796,
+        "gap_s": 0.41000000000349246
+      },
+      {
+        "after_frame": 11581,
+        "time_s": 579.5299999999988,
+        "gap_s": 0.42000000000552973
+      },
+      {
+        "after_frame": 12198,
+        "time_s": 610.739999999998,
+        "gap_s": 0.1500000000014552
+      }
+    ]
+  }
+}
