@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""
+Task 1 - Racelogic (VBOX) dash-cam: object detection + lane position + lane-change log.
+
+Detection (pretrained, no fine-tuning)
+--------------------------------------
+* Vehicles: YOLOv8 (COCO weights, default yolov8m.pt) classes
+  car, motorcycle, bus, truck, bicycle - tracked with ByteTrack so every
+  vehicle gets a persistent ID.
+* Roadside furniture: COCO only covers traffic light, stop sign, bench,
+  fire hydrant and parking meter, so street lights, sign boards, poles etc.
+  are detected with YOLOv8-World (open-vocabulary YOLOv8, default
+  yolov8s-worldv2.pt) prompted with a furniture vocabulary.  The COCO
+  furniture classes are merged in and duplicates removed (class-agnostic NMS).
+  Use --furniture-model none to run COCO YOLOv8 only.
+
+Lane position (classical CV, runs every frame)
+----------------------------------------------
+1. Bird's-eye view (inverse perspective mapping) of the road in front of the
+   bonnet, from a trapezoid defined by the vanishing point (--vp) and two
+   image rows (--roi-top / --roi-bottom).  Defaults are calibrated for the
+   720x576 VBOX camera supplied.
+2. Lane-paint mask: pixels much brighter than their neighbourhood (white
+   paint) or yellow in HLS.
+3. Column histogram -> peaks -> sliding-window search -> 2nd-order fit per
+   lane marking.  Each marking is classified solid / dashed from its
+   vertical coverage.
+4. Markings are tracked over time (nearest-neighbour association, short
+   memory for gaps between dashes).  The ego vehicle sits at the BEV centre
+   column; the lane it is in is bounded by the nearest marking on each side.
+     - lateral offset in lane  = (ego_x - lane_centre) / lane_width
+     - lane index (1 = leftmost lane) from the markings to the left of the
+       car, anchored on the solid road-edge line when visible; otherwise
+       propagated through lane-change events.
+5. Lane change: a tracked marking that crosses the ego column (with
+   hysteresis and a minimum duration) => LEFT (marking moved left-to-right
+   in the image) or RIGHT change, logged with time stamp and frame number.
+
+Outputs (in --out)
+------------------
+  annotated.mp4         boxes, lane overlay, HUD
+  detections.csv        frame, time, group, class, conf, track_id, box
+  lane_log.csv          per-frame lane index, offset, marking positions
+  lane_events.csv       lane-change events
+  summary.json          counts and run settings
+  bev_debug.mp4         (with --debug) bird's-eye mask with fitted markings
+
+Usage
+-----
+    python drv1_detect_lanes.py --input "data/Drv1/VBOX0011 - Trim.mp4" --out outputs/drv1
+    python drv1_detect_lanes.py ... --start 600 --duration 60      # a 1-minute clip
+"""
+import argparse
+import csv
+import json
+import os
+import time
+from collections import Counter, deque
+
+import cv2
+import numpy as np
+
+VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
+COCO_FURNITURE = {"traffic light", "stop sign", "bench", "fire hydrant", "parking meter"}
+WORLD_FURNITURE = ["street light", "traffic light", "traffic sign", "sign board", "billboard",
+                   "utility pole", "bench", "traffic cone", "guard rail"]
+
+COLORS = {"vehicle": (0, 200, 255), "furniture": (255, 120, 0)}
+
+
+# --------------------------------------------------------------------------- #
+# Detection
+# --------------------------------------------------------------------------- #
+def to_h264(path):
+    """Re-encode an OpenCV mp4v file to H.264 (plays in browsers / OneDrive preview, several times smaller).
+    Needs ffmpeg on PATH; otherwise the mp4v file is kept unchanged."""
+    import shutil, subprocess
+    if not os.path.exists(path) or shutil.which("ffmpeg") is None:
+        return False
+    tmp = path[:-4] + ".h264.tmp.mp4"
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path, "-c:v", "libx264", "-preset", "veryfast",
+                        "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", tmp])
+    if r.returncode == 0 and os.path.getsize(tmp) > 0:
+        os.replace(tmp, path)
+        return True
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    return False
+
+
+def pick_device(dev):
+    if dev != "auto":
+        return dev
+    import torch
+    if torch.cuda.is_available():
+        return "cuda:0"
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def nms_agnostic(dets, iou_thr=0.5):
+    """dets: list of dicts with 'box' and 'conf'. Keeps highest-confidence box per overlap."""
+    if not dets:
+        return dets
+    boxes = np.array([d["box"] for d in dets], float)
+    order = np.argsort([-d["conf"] for d in dets])
+    keep = []
+    while len(order):
+        i = order[0]
+        keep.append(i)
+        xx1 = np.maximum(boxes[i, 0], boxes[order[1:], 0]); yy1 = np.maximum(boxes[i, 1], boxes[order[1:], 1])
+        xx2 = np.minimum(boxes[i, 2], boxes[order[1:], 2]); yy2 = np.minimum(boxes[i, 3], boxes[order[1:], 3])
+        inter = np.clip(xx2 - xx1, 0, None) * np.clip(yy2 - yy1, 0, None)
+        a = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+        iou = inter / (a[i] + a[order[1:]] - inter + 1e-9)
+        order = order[1:][iou < iou_thr]
+    return [dets[i] for i in keep]
+
+
+def overlap_frac(a, b):
+    """fraction of box a covered by box b"""
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0])); ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    return iw * ih / max((a[2] - a[0]) * (a[3] - a[1]), 1e-9)
+
+
+class Detector:
+    def __init__(self, vehicle_model, furniture_model, conf, furniture_conf, imgsz, device, tracker):
+        from ultralytics import YOLO
+        self.device, self.conf, self.fconf, self.imgsz, self.tracker = device, conf, furniture_conf, imgsz, tracker
+        self.coco = YOLO(vehicle_model)
+        names = self.coco.names
+        self.coco_ids = [i for i, n in names.items() if n in VEHICLE_CLASSES | COCO_FURNITURE]
+        self.world = None
+        if furniture_model and furniture_model.lower() != "none":
+            try:
+                self.world = YOLO(furniture_model)
+                self.world.set_classes(WORLD_FURNITURE)
+            except Exception as e:
+                print(f"[warn] YOLO-World unavailable ({e}); furniture limited to COCO classes")
+                self.world = None
+
+    def __call__(self, frame):
+        dets = []
+        r = self.coco.track(frame, persist=True, conf=self.conf, imgsz=self.imgsz,
+                            device=self.device, tracker=self.tracker, verbose=False)[0]
+        furn = []
+        keep = set(self.coco_ids)
+        for b in r.boxes:
+            if int(b.cls) not in keep:          # filter here: classes= is slow on MPS
+                continue
+            name = r.names[int(b.cls)]
+            d = dict(cls=name, conf=float(b.conf), box=b.xyxy[0].tolist(),
+                     tid=int(b.id) if b.id is not None else -1, src="yolov8")
+            if name in VEHICLE_CLASSES:
+                d["group"] = "vehicle"; dets.append(d)
+            else:
+                d["group"] = "furniture"; furn.append(d)
+        if self.world is not None:
+            rw = self.world.track(frame, persist=True, conf=self.fconf, imgsz=self.imgsz,
+                                  device=self.device, tracker=self.tracker, verbose=False)[0]
+            for b in rw.boxes:
+                furn.append(dict(cls=rw.names[int(b.cls)], conf=float(b.conf), box=b.xyxy[0].tolist(),
+                                 tid=int(b.id) if b.id is not None else -1, src="yolov8-world",
+                                 group="furniture"))
+        furn = nms_agnostic(furn, 0.5)
+        # open-vocabulary false positives often sit on trucks/buses: drop furniture
+        # boxes that lie mostly inside a detected vehicle
+        vb = [d["box"] for d in dets]
+        furn = [f for f in furn if max((overlap_frac(f["box"], v) for v in vb), default=0) < 0.6]
+        return dets + furn
