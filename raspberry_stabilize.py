@@ -200,3 +200,84 @@ def static_mask(shape, top_frac, bottom_frac):
         m[h - int(h * bottom_frac):] = 0
     return m
 
+
+# --------------------------------------------------------------------------- #
+# Stability metrics (identical procedure for "before" and "after")
+# --------------------------------------------------------------------------- #
+class StabilityMeter:
+    """
+    Feed grayscale frames one by one.  Collects
+      * per-frame mean corner displacement and global (dx, dy, da),
+      * corner trajectories over windows of `win` frames -> detrended variance.
+    """
+
+    def __init__(self, win=30, detrend_radius=5, mask=None, center=(0.0, 0.0)):
+        self.win, self.rad, self.mask, self.center = win, detrend_radius, mask, center
+        self.prev = None
+        self.disp, self.gmot = [], []
+        self.tracks = None          # (n_pts, t, 2) for current window
+        self.track_var = []         # per-window mean detrended variance (per corner)
+        self.common_var = []        # per-window variance of the median (common-mode) residual
+        self.t_in_win = 0
+
+    def _close_window(self):
+        if self.tracks is None:
+            return
+        tr = np.stack(self.tracks, 1)                       # (n, t, 2)
+        alive = self.alive
+        tr = tr[alive]
+        if len(tr) >= 10 and tr.shape[1] > 2 * self.rad + 2:
+            res = np.stack([t - moving_average(t, self.rad) for t in tr])   # high-frequency part (n,t,2)
+            self.track_var.append(float(res.var(1).sum(-1).mean()))         # var_x + var_y, mean over corners
+            # camera shake moves every corner together; leaf flutter / parallax / LK noise do not.
+            common = np.median(res, axis=0)                                 # (t,2)
+            self.common_var.append(float(common.var(0).sum()))
+        self.tracks = None
+
+    def update(self, g):
+        if self.prev is not None:
+            p0, p1 = track_corners(self.prev, g, self.mask)
+            if p0 is not None and len(p0):
+                self.disp.append(float(np.linalg.norm(p1 - p0, axis=1).mean()))
+                s = similarity_from_points(p0, p1, self.center)
+                if s is not None:
+                    self.gmot.append(s[:3])
+            # trajectory window
+            if self.tracks is not None:
+                last = self.tracks[-1].reshape(-1, 1, 2).astype(np.float32)
+                nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.prev, g, last, None, **LK_PARAMS)
+                self.alive &= st.ravel() == 1
+                self.tracks.append(nxt.reshape(-1, 2))
+                self.t_in_win += 1
+                if self.t_in_win >= self.win:
+                    self._close_window()
+        if self.tracks is None:
+            p = cv2.goodFeaturesToTrack(g, mask=self.mask, **FEATURE_PARAMS)
+            if p is not None and len(p) >= 10:
+                self.tracks = [p.reshape(-1, 2)]
+                self.alive = np.ones(len(p), bool)
+                self.t_in_win = 0
+        self.prev = g
+
+    def summary(self):
+        self._close_window()
+        g = np.array(self.gmot) if self.gmot else np.zeros((1, 3))
+        d = np.array(self.disp) if self.disp else np.zeros(1)
+        # high-frequency jitter: inter-frame global motion minus its local average
+        hf = g[:, :2] - moving_average(g[:, :2], 5) if len(g) > 11 else g[:, :2]
+        return {
+            "frames_measured": len(self.disp) + 1,
+            "mean_interframe_displacement_px": float(d.mean()),
+            "median_interframe_displacement_px": float(np.median(d)),
+            "std_dx_px": float(g[:, 0].std()),
+            "std_dy_px": float(g[:, 1].std()),
+            "std_dtheta_deg": float(np.degrees(g[:, 2]).std()),
+            "mean_abs_dx_px": float(np.abs(g[:, 0]).mean()),
+            "mean_abs_dy_px": float(np.abs(g[:, 1]).mean()),
+            "mean_abs_dtheta_deg": float(np.abs(np.degrees(g[:, 2])).mean()),
+            "jitter_displacement_px": float(np.linalg.norm(hf, axis=1).mean()),
+            "corner_trajectory_variance_px2": float(np.mean(self.track_var)) if self.track_var else float("nan"),
+            "common_mode_trajectory_variance_px2": float(np.mean(self.common_var)) if self.common_var else float("nan"),
+            "n_trajectory_windows": len(self.track_var),
+        }
+
