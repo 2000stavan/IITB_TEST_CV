@@ -169,3 +169,77 @@ class Detector:
         vb = [d["box"] for d in dets]
         furn = [f for f in furn if max((overlap_frac(f["box"], v) for v in vb), default=0) < 0.6]
         return dets + furn
+
+
+# --------------------------------------------------------------------------- #
+# Lane detection
+# --------------------------------------------------------------------------- #
+class LaneDetector:
+    def __init__(self, frame_w, frame_h, vp, roi_top, roi_bottom, bottom_half_width, bev=(600, 600)):
+        self.W, self.H = frame_w, frame_h
+        self.bw, self.bh = bev
+        vx, vy = vp
+        # trapezoid whose sides pass through the vanishing point
+        xb0, xb1 = vx - bottom_half_width, vx + bottom_half_width
+        k = (roi_top - vy) / (roi_bottom - vy)
+        xt0, xt1 = vx + (xb0 - vx) * k, vx + (xb1 - vx) * k
+        self.src = np.float32([[xt0, roi_top], [xt1, roi_top], [xb1, roi_bottom], [xb0, roi_bottom]])
+        dst = np.float32([[0, 0], [self.bw, 0], [self.bw, self.bh], [0, self.bh]])
+        self.M = cv2.getPerspectiveTransform(self.src, dst)
+        self.Minv = cv2.getPerspectiveTransform(dst, self.src)
+        # ego position = camera centre column at the bottom row
+        self.ego_x = (self.W / 2 - xb0) / (xb1 - xb0) * self.bw
+        self.min_sep = 0.25 * self.bw  # minimum spacing between markings (BEV px)
+
+    def mask(self, frame):
+        bev = cv2.warpPerspective(frame, self.M, (self.bw, self.bh), flags=cv2.INTER_LINEAR)
+        hls = cv2.cvtColor(bev, cv2.COLOR_BGR2HLS)
+        L = hls[:, :, 1].astype(np.int16)
+        # bright relative to local road surface (robust to shadows / exposure)
+        local = cv2.blur(L, (41, 41)).astype(np.int16)
+        white = (L - local > 14) & (L > 105)
+        yellow = (hls[:, :, 0] > 15) & (hls[:, :, 0] < 35) & (hls[:, :, 2] > 140) & (L - local > 10)
+        m = ((white | yellow) * 255).astype(np.uint8)
+        # keep thin, mostly-vertical structures (paint), drop blobs
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 7)))
+        return bev, m
+
+    def find_markings(self, m, nwin=12, margin=22, minpix=25):
+        h, w = m.shape
+        hist = m[h // 3:].sum(0).astype(float) / 255
+        hist = np.convolve(hist, np.ones(15) / 15, mode="same")
+        peaks = []
+        hh = hist.copy()
+        while True:
+            x = int(hh.argmax())
+            if hh[x] < 6:                         # need at least ~6 rows of paint
+                break
+            peaks.append(x)
+            hh[max(0, x - int(self.min_sep)):x + int(self.min_sep)] = 0
+        ys, xs = m.nonzero()
+        wh = h // nwin
+        out = []
+        for x0 in sorted(peaks):
+            cx, px, py, hit = x0, [], [], 0
+            for wi in range(nwin):
+                y_lo, y_hi = h - (wi + 1) * wh, h - wi * wh
+                sel = (ys >= y_lo) & (ys < y_hi) & (xs >= cx - margin) & (xs < cx + margin)
+                n = int(sel.sum())
+                if n >= minpix:
+                    hit += 1
+                    px.append(xs[sel]); py.append(ys[sel])
+                    cx = int(xs[sel].mean())
+            if hit < 3:
+                continue
+            px, py = np.concatenate(px), np.concatenate(py)
+            deg = 2 if hit >= 6 else 1
+            fit = np.polyfit(py, px, deg)
+            if deg == 1:
+                fit = np.r_[0.0, fit]
+            xb = float(np.polyval(fit, h - 1))
+            if abs(fit[0]) > 2e-3 or not (-0.2 * w < xb < 1.2 * w):   # implausibly curved / off-screen
+                continue
+            coverage = hit / nwin
+            out.append(dict(x=xb, fit=fit, coverage=coverage, solid=coverage >= 0.8))
+        return out
+
