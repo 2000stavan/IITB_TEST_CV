@@ -1,0 +1,13 @@
+# Python env
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Input videos provided by IITB (large; download from the original SharePoint link)
+data/
+
+
+# Output videos exceed GitHub's 100 MB file limit
+*.mp4
+*.log

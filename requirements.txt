@@ -1,0 +1,8 @@
+ultralytics>=8.3        # YOLOv8 + YOLOv8-World (pulls torch, torchvision)
+opencv-python>=4.8
+numpy
+scipy                   # faster ByteTrack assignment
+matplotlib              # stability plots
+# YOLOv8-World also needs OpenAI CLIP. Ultralytics installs it automatically on first use (needs git);
+# if that fails, the script warns and falls back to COCO-only furniture classes.
+# Manual install: pip install git+https://github.com/ultralytics/CLIP.git
