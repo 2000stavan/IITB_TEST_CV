@@ -141,3 +141,62 @@ LK_PARAMS = dict(winSize=(21, 21), maxLevel=3,
                  criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
 
 
+def track_corners(prev_g, cur_g, mask=None):
+    """Return matched (prev_pts, cur_pts) using Shi-Tomasi + LK (forward-backward checked)."""
+    p0 = cv2.goodFeaturesToTrack(prev_g, mask=mask, **FEATURE_PARAMS)
+    if p0 is None or len(p0) < 8:
+        return None, None
+    p1, st, _ = cv2.calcOpticalFlowPyrLK(prev_g, cur_g, p0, None, **LK_PARAMS)
+    p0r, st2, _ = cv2.calcOpticalFlowPyrLK(cur_g, prev_g, p1, None, **LK_PARAMS)
+    fb = np.linalg.norm(p0 - p0r, axis=2).ravel()
+    good = (st.ravel() == 1) & (st2.ravel() == 1) & (fb < 1.0)
+    return p0[good].reshape(-1, 2), p1[good].reshape(-1, 2)
+
+
+class OrbMatcher:
+    def __init__(self):
+        self.orb = cv2.ORB_create(nfeatures=1500, fastThreshold=10)
+        self.bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+
+    def match(self, prev_g, cur_g, mask=None):
+        k0, d0 = self.orb.detectAndCompute(prev_g, mask)
+        k1, d1 = self.orb.detectAndCompute(cur_g, mask)
+        if d0 is None or d1 is None or len(k0) < 8 or len(k1) < 8:
+            return None, None
+        m = sorted(self.bf.match(d0, d1), key=lambda x: x.distance)[:500]
+        p0 = np.float32([k0[x.queryIdx].pt for x in m])
+        p1 = np.float32([k1[x.trainIdx].pt for x in m])
+        return p0, p1
+
+
+def similarity_from_points(p0, p1, center=(0.0, 0.0)):
+    """
+    RANSAC similarity p0 -> p1 expressed about `center` (the image centre), so that
+    zoom / roll do not leak into the translation term (forward driving produces a
+    zoom about the focus of expansion; fitted about the top-left corner it would
+    look like a large drifting translation).  Returns (dx, dy, da, ds, inliers).
+    """
+    if p0 is None or len(p0) < 8:
+        return None
+    c = np.float32(center)
+    M, inl = cv2.estimateAffinePartial2D(p0 - c, p1 - c, method=cv2.RANSAC,
+                                         ransacReprojThreshold=2.0, maxIters=2000,
+                                         confidence=0.995)
+    if M is None:
+        return None
+    dx, dy = M[0, 2], M[1, 2]
+    da = np.arctan2(M[1, 0], M[0, 0])
+    ds = np.hypot(M[0, 0], M[1, 0])
+    return dx, dy, da, ds, int(inl.sum())
+
+
+def static_mask(shape, top_frac, bottom_frac):
+    """Mask out a band (e.g. a bonnet/dashboard that moves with the camera)."""
+    h, w = shape
+    m = np.full((h, w), 255, np.uint8)
+    if top_frac > 0:
+        m[: int(h * top_frac)] = 0
+    if bottom_frac > 0:
+        m[h - int(h * bottom_frac):] = 0
+    return m
+
