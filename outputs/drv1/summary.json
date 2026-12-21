@@ -1,0 +1,38 @@
+{
+  "input": "/Users/stavandesai/Desktop/iitb_test/data/Drv1/VBOX0011 - Trim.mp4",
+  "frames": 37575,
+  "fps": 25.000149701495218,
+  "start_frame": 0,
+  "device": "mps",
+  "vehicle_model": "yolov8m.pt",
+  "furniture_model": "yolov8s-worldv2.pt",
+  "det_stride": 1,
+  "processing_s": 196.1,
+  "unique_tracked_vehicles": {
+    "truck": 293,
+    "car": 636,
+    "bus": 77,
+    "motorcycle": 27
+  },
+  "unique_tracked_furniture": {
+    "street light": 500,
+    "sign board": 24,
+    "traffic light": 14,
+    "traffic sign": 21,
+    "billboard": 18,
+    "traffic cone": 1,
+    "fire hydrant": 1
+  },
+  "lane_changes": 21,
+  "lane_changes_left": 12,
+  "lane_changes_right": 9,
+  "lane_geometry": {
+    "vp": [
+      352,
+      352
+    ],
+    "roi_top": 392,
+    "roi_bottom": 505,
+    "roi_half_width": 560
+  }
+}

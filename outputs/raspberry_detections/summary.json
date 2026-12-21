@@ -1,0 +1,40 @@
+{
+  "input": "/Users/stavandesai/Desktop/iitb_test/outputs/raspberry_new/stabilized.mp4",
+  "frames": 16575,
+  "fps": 19.984,
+  "start_frame": 0,
+  "device": "mps",
+  "vehicle_model": "yolov8m.pt",
+  "furniture_model": "yolov8s-worldv2.pt",
+  "det_stride": 1,
+  "processing_s": 1433.9,
+  "unique_tracked_vehicles": {
+    "car": 442,
+    "motorcycle": 221,
+    "truck": 120,
+    "bicycle": 23,
+    "bus": 24
+  },
+  "unique_tracked_furniture": {
+    "stop sign": 5,
+    "bench": 6,
+    "street light": 50,
+    "traffic sign": 8,
+    "sign board": 7,
+    "traffic cone": 56,
+    "fire hydrant": 9,
+    "parking meter": 1
+  },
+  "lane_changes": 0,
+  "lane_changes_left": 0,
+  "lane_changes_right": 0,
+  "lane_geometry": {
+    "vp": [
+      352,
+      352
+    ],
+    "roi_top": 392,
+    "roi_bottom": 505,
+    "roi_half_width": 560
+  }
+}
