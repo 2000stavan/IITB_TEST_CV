@@ -395,3 +395,218 @@ class LaneTracker:
                     n_marks=len(live), left_solid=bool(left and left[-1]["solid"] > 0.5),
                     right_solid=right_solid)
 
+
+# --------------------------------------------------------------------------- #
+# Drawing
+# --------------------------------------------------------------------------- #
+def draw_lane_overlay(frame, lane, marks, ld):
+    h = ld.bh
+    ys = np.linspace(0, h - 1, 30)
+    over = np.zeros_like(frame)
+    for m in marks:
+        xs = np.polyval(m["fit"], ys)
+        pts = cv2.perspectiveTransform(np.c_[xs, ys].reshape(-1, 1, 2).astype(np.float32), ld.Minv)
+        cv2.polylines(over, [pts.astype(np.int32)], False, (0, 255, 0) if m["solid"] else (0, 255, 255), 4)
+    if lane["L"] is not None and lane["R"] is not None:
+        poly = np.float32([[lane["L"], 0], [lane["R"], 0], [lane["R"], h], [lane["L"], h]]).reshape(-1, 1, 2)
+        # shift top to follow the marking curvature roughly: use straight band in BEV
+        p = cv2.perspectiveTransform(poly, ld.Minv).astype(np.int32)
+        cv2.fillPoly(over, [p], (60, 160, 60))
+    return cv2.addWeighted(frame, 1.0, over, 0.45, 0)
+
+
+def draw_hud(frame, lane, last_event, t, nveh, nfurn, show_lane=True):
+    lines = [f"t={t:7.2f}s  vehicles={nveh}  furniture={nfurn}"]
+    if not show_lane:
+        cv2.rectangle(frame, (0, 0), (frame.shape[1], 40), (0, 0, 0), -1)
+        cv2.putText(frame, lines[0], (8, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+        return
+    li = lane["lane_index"]
+    lines.append("lane: " + (f"#{li} from left" if li else "unknown") +
+                 ("" if lane["offset"] is None else f"   offset {lane['offset']:+.2f} lane-widths"))
+    if last_event:
+        lines.append(f"last lane change: {last_event['direction']} @ {last_event['time_s']:.1f}s")
+    y = 22
+    cv2.rectangle(frame, (0, 0), (frame.shape[1], 18 + 22 * len(lines)), (0, 0, 0), -1)
+    for s in lines:
+        cv2.putText(frame, s, (8, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+        y += 22
+    if lane["event"]:
+        cv2.putText(frame, f"LANE CHANGE {lane['event']}", (frame.shape[1] // 2 - 140, 120),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3, cv2.LINE_AA)
+
+
+def draw_boxes(frame, dets):
+    for d in dets:
+        x1, y1, x2, y2 = map(int, d["box"])
+        c = COLORS[d["group"]]
+        cv2.rectangle(frame, (x1, y1), (x2, y2), c, 2)
+        lab = f"{d['cls']} {d['conf']:.2f}" + (f" #{d['tid']}" if d["tid"] >= 0 else "")
+        (tw, th), _ = cv2.getTextSize(lab, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+        cv2.rectangle(frame, (x1, max(0, y1 - th - 4)), (x1 + tw + 2, y1), c, -1)
+        cv2.putText(frame, lab, (x1 + 1, y1 - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+
+
+# --------------------------------------------------------------------------- #
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--input", required=True)
+    ap.add_argument("--out", default="outputs/drv1")
+    ap.add_argument("--vehicle-model", default="yolov8m.pt")
+    ap.add_argument("--furniture-model", default="yolov8s-worldv2.pt", help="'none' = COCO furniture only")
+    ap.add_argument("--conf", type=float, default=0.30)
+    ap.add_argument("--furniture-conf", type=float, default=0.15)
+    ap.add_argument("--imgsz", type=int, default=736)
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--tracker", default="bytetrack.yaml")
+    ap.add_argument("--det-stride", type=int, default=1, help="run detectors every N frames")
+    ap.add_argument("--start", type=float, default=0.0)
+    ap.add_argument("--duration", type=float, default=0.0, help="seconds (0 = all)")
+    # lane geometry (defaults calibrated for the 720x576 VBOX camera)
+    ap.add_argument("--vp", type=float, nargs=2, default=[352, 352], help="vanishing point x y (px)")
+    ap.add_argument("--roi-top", type=int, default=392)
+    ap.add_argument("--roi-bottom", type=int, default=505)
+    ap.add_argument("--roi-half-width", type=int, default=560, help="half width of BEV at roi-bottom (px)")
+    ap.add_argument("--detections-csv", default=None,
+                    help="reuse detections.csv from an earlier run instead of running YOLO (lane re-runs)")
+    ap.add_argument("--no-lanes", action="store_true",
+                    help="detection only (e.g. the Raspberry video, which does not see lane markings)")
+    ap.add_argument("--no-video", action="store_true")
+    ap.add_argument("--keep-mp4v", action="store_true", help="skip the H.264 re-encode (ffmpeg) of output videos")
+    ap.add_argument("--debug", action="store_true", help="also write bird's-eye debug video")
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    cap = cv2.VideoCapture(args.input)
+    if not cap.isOpened():
+        raise SystemExit(f"cannot open {args.input}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    f0 = int(args.start * fps)
+    n = total - f0 if args.duration <= 0 else min(total - f0, int(args.duration * fps))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
+    device = pick_device(args.device)
+    print(f"{W}x{H} @ {fps:.2f} fps, frames {f0}..{f0 + n - 1}, device={device}")
+
+    cached = None
+    if args.detections_csv:
+        cached = {}
+        with open(args.detections_csv) as f:
+            for r in csv.DictReader(f):
+                cached.setdefault(int(r["frame"]), []).append(dict(
+                    group=r["group"], cls=r["class"], conf=float(r["conf"]), tid=int(r["track_id"]),
+                    src=r["source"], box=[float(r[k]) for k in ("x1", "y1", "x2", "y2")]))
+        det = lambda fr, fi: cached.get(fi, [])
+        print(f"reusing detections from {args.detections_csv}")
+    else:
+        yolo = Detector(args.vehicle_model, args.furniture_model, args.conf, args.furniture_conf,
+                        args.imgsz, device, args.tracker)
+        det = lambda fr, fi: yolo(fr)
+    ld = LaneDetector(W, H, args.vp, args.roi_top, args.roi_bottom, args.roi_half_width)
+    lt = LaneTracker(ld.ego_x, ld.bw, fps)
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    vw = None if args.no_video else cv2.VideoWriter(os.path.join(args.out, "annotated.mp4"), fourcc, fps, (W, H))
+    vdbg = cv2.VideoWriter(os.path.join(args.out, "bev_debug.mp4"), fourcc, fps, (ld.bw * 2, ld.bh)) if args.debug else None
+
+    fdet = open(os.path.join(args.out, "detections.csv"), "w", newline="")
+    wdet = csv.writer(fdet)
+    wdet.writerow(["frame", "time_s", "group", "class", "conf", "track_id", "source", "x1", "y1", "x2", "y2"])
+    flane = open(os.devnull if args.no_lanes else os.path.join(args.out, "lane_log.csv"), "w", newline="")
+    wlane = csv.writer(flane)
+    wlane.writerow(["frame", "time_s", "lane_index_from_left", "offset_lane_widths", "left_marking_x_bev",
+                    "right_marking_x_bev", "left_is_solid", "right_is_solid", "n_markings", "event"])
+
+    uniq = {"vehicle": {}, "furniture": {}}
+    dets, last_event = [], None
+    t0 = time.time()
+    for k in range(n):
+        ok, frame = cap.read()
+        if not ok:
+            n = k
+            break
+        fi = f0 + k
+        ts = fi / fps
+        if k % args.det_stride == 0:
+            dets = det(frame, fi)
+            for d in dets:
+                wdet.writerow([fi, f"{ts:.3f}", d["group"], d["cls"], f"{d['conf']:.3f}", d["tid"], d["src"],
+                               *[f"{v:.1f}" for v in d["box"]]])
+                if d["tid"] >= 0:
+                    uniq[d["group"]].setdefault((d["src"], d["tid"]), Counter())[d["cls"]] += 1
+        if args.no_lanes:
+            marks, lane = [], dict(L=None, R=None, offset=None, lane_index=None, event=None, n_marks=0,
+                                   left_solid=False, right_solid=False)
+        else:
+            bev, m = ld.mask(frame)
+            marks = ld.find_markings(m)
+            lane = lt.update(marks, fi)
+        if lane["event"]:
+            last_event = lt.events[-1]
+            print(f"  lane change {lane['event']:5s} at {ts:8.2f}s (frame {fi})")
+        wlane.writerow([fi, f"{ts:.3f}", lane["lane_index"] or "",
+                        "" if lane["offset"] is None else f"{lane['offset']:.3f}",
+                        "" if lane["L"] is None else f"{lane['L']:.1f}",
+                        "" if lane["R"] is None else f"{lane['R']:.1f}",
+                        int(lane["left_solid"]), int(lane["right_solid"]), lane["n_marks"], lane["event"] or ""])
+        if vw is not None:
+            out = draw_lane_overlay(frame, lane, marks, ld)
+            draw_boxes(out, dets)
+            draw_hud(out, lane, last_event, ts, sum(d["group"] == "vehicle" for d in dets),
+                     sum(d["group"] == "furniture" for d in dets), show_lane=not args.no_lanes)
+            vw.write(out)
+        if vdbg is not None:
+            dbg = cv2.cvtColor(m, cv2.COLOR_GRAY2BGR)
+            for mk in marks:
+                ys = np.linspace(0, ld.bh - 1, 30)
+                cv2.polylines(dbg, [np.c_[np.polyval(mk["fit"], ys), ys].astype(np.int32)], False,
+                              (0, 255, 0) if mk["solid"] else (0, 255, 255), 2)
+            cv2.line(dbg, (int(ld.ego_x), 0), (int(ld.ego_x), ld.bh), (0, 0, 255), 1)
+            vdbg.write(np.hstack([bev, dbg]))
+        if k and k % 500 == 0:
+            el = time.time() - t0
+            print(f"  {k}/{n} frames  {k / el:.1f} fps  eta {(n - k) / (k / el) / 60:.1f} min")
+    cap.release()
+    for v in (vw, vdbg):
+        if v is not None:
+            v.release()
+    fdet.close(); flane.close()
+    if not args.keep_mp4v:
+        for name in ("annotated.mp4", "bev_debug.mp4"):
+            to_h264(os.path.join(args.out, name))
+
+    with open(os.devnull if args.no_lanes else os.path.join(args.out, "lane_events.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["frame", "time_s", "timestamp", "direction", "from_lane", "to_lane", "method"])
+        for e in lt.events:
+            s = e["time_s"]
+            w.writerow([e["frame"], f"{s:.2f}", f"{int(s // 60):02d}:{s % 60:05.2f}", e["direction"],
+                        e["from_lane"] or "", e["to_lane"] or "", e["method"]])
+
+    def uniq_counts(g):
+        c = Counter()
+        for cnt in uniq[g].values():
+            if sum(cnt.values()) >= 3:        # ignore tracks seen in < 3 detections
+                c[cnt.most_common(1)[0][0]] += 1
+        return dict(c)
+
+    summary = dict(input=os.path.abspath(args.input), frames=n, fps=fps, start_frame=f0,
+                   device=device,
+                   vehicle_model=args.vehicle_model if not args.detections_csv else f"reused from {args.detections_csv}",
+                   furniture_model=args.furniture_model if not args.detections_csv else f"reused from {args.detections_csv}",
+                   det_stride=args.det_stride, processing_s=round(time.time() - t0, 1),
+                   unique_tracked_vehicles=uniq_counts("vehicle"),
+                   unique_tracked_furniture=uniq_counts("furniture"),
+                   lane_changes=len(lt.events),
+                   lane_changes_left=sum(e["direction"] == "LEFT" for e in lt.events),
+                   lane_changes_right=sum(e["direction"] == "RIGHT" for e in lt.events),
+                   lane_geometry=dict(vp=args.vp, roi_top=args.roi_top, roi_bottom=args.roi_bottom,
+                                      roi_half_width=args.roi_half_width))
+    with open(os.path.join(args.out, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=2)
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
