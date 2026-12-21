@@ -243,3 +243,155 @@ class LaneDetector:
             out.append(dict(x=xb, fit=fit, coverage=coverage, solid=coverage >= 0.8))
         return out
 
+
+class LaneTracker:
+    """Tracks markings in BEV, derives ego lane, lane index and lane-change events."""
+
+    def __init__(self, ego_x, bev_w, fps, max_missing=12, assoc=35, cross_margin=12, confirm=4):
+        self.ego, self.bw, self.fps = ego_x, bev_w, fps
+        self.tracks = {}          # id -> dict(x, side, missing, age, solid_votes, crossed_frames)
+        self.next_id = 0
+        self.max_missing, self.assoc, self.margin, self.confirm = max_missing, assoc, cross_margin, confirm
+        self.lane_width = 0.40 * bev_w
+        self.lane_index = None
+        self.events = []
+        self.last_event_frame = -10 ** 9
+        self.prev_LR = None
+        self.last_jump_frame = -10 ** 9   # last frame the ego-lane boundaries jumped by ~1 lane
+        self.last_jump_dir = None
+        self.off_hist = deque(maxlen=int(3 * fps))
+
+    def _side(self, x):
+        if x < self.ego - self.margin:
+            return "L"
+        if x > self.ego + self.margin:
+            return "R"
+        return None
+
+    def update(self, marks, frame_idx):
+        # association (greedy nearest)
+        unmatched = list(range(len(marks)))
+        for tid, t in sorted(self.tracks.items(), key=lambda kv: kv[1]["missing"]):
+            if not unmatched:
+                break
+            d = [abs(marks[i]["x"] - t["x"]) for i in unmatched]
+            j = int(np.argmin(d))
+            if d[j] < self.assoc:
+                m = marks[unmatched.pop(j)]
+                t["x"] = 0.6 * m["x"] + 0.4 * t["x"]
+                t["missing"] = 0; t["age"] += 1
+                t["solid"] = 0.9 * t["solid"] + 0.1 * float(m["solid"])
+                t["seen"] = True
+            else:
+                t["seen"] = False
+        for tid, t in self.tracks.items():
+            if not t.get("seen"):
+                t["missing"] += 1
+            t["seen"] = False
+        for i in unmatched:
+            m = marks[i]
+            self.tracks[self.next_id] = dict(x=m["x"], missing=0, age=1, solid=float(m["solid"]),
+                                             side=self._side(m["x"]), pending=None, seen=False)
+            self.next_id += 1
+        self.tracks = {k: v for k, v in self.tracks.items() if v["missing"] <= self.max_missing}
+
+        # crossing detection (candidate; confirmed below against the offset signature)
+        event, cand = None, None
+        for tid, t in self.tracks.items():
+            s = self._side(t["x"])
+            # only long-lived dashed dividers count: solid lines are road edges / shoulders
+            if s is None or t["age"] < 10 or t["solid"] > 0.5:
+                continue
+            if t["side"] is None:
+                t["side"] = s
+            elif s != t["side"]:
+                t["pending"] = (t["pending"] or 0) + 1
+                if t["pending"] >= self.confirm and frame_idx - self.last_event_frame > self.fps:
+                    # marking moved from R->L means the car moved right
+                    cand = "RIGHT" if t["side"] == "R" else "LEFT"
+                    t["side"], t["pending"] = s, None
+                elif t["pending"] >= self.confirm:
+                    t["side"], t["pending"] = s, None
+            else:
+                t["pending"] = None
+
+        live = sorted([t for t in self.tracks.values() if t["missing"] <= 3], key=lambda t: t["x"])
+        left = [t for t in live if t["x"] < self.ego]
+        right = [t for t in live if t["x"] >= self.ego]
+        L = left[-1]["x"] if left else None
+        R = right[0]["x"] if right else None
+        if L is not None and R is not None and 0.25 * self.bw < R - L < 0.7 * self.bw:
+            self.lane_width = 0.95 * self.lane_width + 0.05 * (R - L)
+        if L is None and R is not None:
+            L = R - self.lane_width
+        if R is None and L is not None:
+            R = L + self.lane_width
+        offset = None
+        if L is not None and R is not None:
+            offset = (self.ego - (L + R) / 2) / max(R - L, 1)
+            # a genuine lane change swaps the ego-lane boundary for the next marking,
+            # i.e. L or R jumps by about one lane width
+            # and the in-lane offset shows the signature: drift towards one line
+            # (|offset| -> 0.5) then restart from the opposite side of the new lane.
+            if self.prev_LR is not None:
+                pL, pR = self.prev_LR
+                if max(abs(L - pL), abs(R - pR)) > 0.5 * self.lane_width:
+                    pre = [o for f, o in self.off_hist if f >= frame_idx - 2 * self.fps]
+                    d = None
+                    if pre and max(pre) > 0.25 and offset < -0.15:
+                        d = "RIGHT"
+                    elif pre and min(pre) < -0.25 and offset > 0.15:
+                        d = "LEFT"
+                    if d:
+                        self.last_jump_frame, self.last_jump_dir = frame_idx, d
+            self.prev_LR = (L, R)
+            self.off_hist.append((frame_idx, offset))
+        if cand and frame_idx - self.last_jump_frame <= 1.5 * self.fps and cand == self.last_jump_dir:
+            event = cand
+            self.last_event_frame = frame_idx
+
+        # lane index from markings: anchor on a solid left road-edge line
+        idx_obs = None
+        if left:
+            solid_left = [i for i, t in enumerate(left) if t["solid"] > 0.5]
+            if solid_left:
+                idx_obs = len(left) - solid_left[-1]     # markings between edge and car
+        prev = self.lane_index
+        if event:
+            if self.lane_index is not None:
+                new = self.lane_index + (-1 if event == "LEFT" else 1)
+                if new < 1:            # contradicts the index estimate: index was wrong
+                    prev, new = None, None
+                self.lane_index = new
+            self.events.append(dict(frame=frame_idx, time_s=frame_idx / self.fps, direction=event,
+                                    from_lane=prev, to_lane=self.lane_index, method="marking-crossing"))
+        if idx_obs is not None:
+            # observation overrides only when stable (10 of the last 15 frames)
+            self._obs_hist = getattr(self, "_obs_hist", [])[-14:] + [idx_obs]
+            val, cnt = Counter(self._obs_hist).most_common(1)[0]
+            if cnt >= 10 and val != self.lane_index:
+                recent_event = frame_idx - self.last_event_frame <= 3 * self.fps
+                recent_jump = frame_idx - self.last_jump_frame <= 3 * self.fps
+                if self.lane_index is None:
+                    self.lane_index = val                      # initialisation
+                elif recent_event:
+                    if self.events[-1]["to_lane"] in (None, val):
+                        self.events[-1]["to_lane"] = val
+                    self.lane_index = val
+                elif (recent_jump and abs(val - self.lane_index) == 1 and
+                      self.last_jump_dir == ("LEFT" if val < self.lane_index else "RIGHT")):
+                    # lane changed while the crossing itself was not seen (occlusion, faded paint):
+                    # log it as an inferred event at the moment the new lane was confirmed
+                    event = "LEFT" if val < self.lane_index else "RIGHT"
+                    self.events.append(dict(frame=frame_idx, time_s=frame_idx / self.fps, direction=event,
+                                            from_lane=self.lane_index, to_lane=val, method="inferred-lane-index"))
+                    self.last_event_frame = frame_idx
+                    self.lane_index = val
+                elif frame_idx - self.last_event_frame > 20 * self.fps and cnt == 15:
+                    # long-term disagreement without any boundary jump: re-anchor silently
+                    self.lane_index = val
+        right_solid = bool(right and right[0]["solid"] > 0.5)
+        return dict(L=L, R=R, offset=offset, lane_index=self.lane_index, event=event,
+                    n_marks=len(live), left_solid=bool(left and left[-1]["solid"] > 0.5),
+                    right_solid=right_solid)
+
