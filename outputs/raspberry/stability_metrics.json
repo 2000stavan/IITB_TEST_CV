@@ -1,5 +1,5 @@
 {
-  "input": "/Users/stavandesai/Desktop/iitb_test/data/Raspberry_Cam/Video_20FPS_CAM2_Rec_005.mp4",
+  "input": "data/Raspberry_Cam/Video_20FPS_CAM2_Rec_005.mp4",
   "rotation_deg_cw": 180,
   "method": "flow",
   "frames": 16575,
@@ -71,7 +71,7 @@
     "common_mode_trajectory_variance_px2": 74.98154748996274
   },
   "frame_log": {
-    "file": "/Users/stavandesai/Desktop/iitb_test/data/Raspberry_Cam/Frames_20FPS_CAM2_Rec_005.txt",
+    "file": "data/Raspberry_Cam/Frames_20FPS_CAM2_Rec_005.txt",
     "entries": 16575,
     "matches_video_frame_count": true,
     "capture_duration_s": 829.4599999999991,

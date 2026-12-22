@@ -22,11 +22,13 @@ data/Drv1/VBOX0011 - Trim.mp4
 data/Raspberry_Cam/Video_20FPS_CAM2_Rec_005.mp4
 ```
 
-The pretrained weights (`yolov8m.pt`, `yolov8s-worldv2.pt`) download automatically on the first run.
+The pretrained weights (`yolov8m.pt`, `yolov8s-worldv2.pt`) are included in this repo; if they are missing, they download automatically on the first run.
 If [ffmpeg](https://ffmpeg.org) is on the PATH (optional), output videos are re-encoded to H.264 automatically. They then play in browsers and OneDrive preview, and are several times smaller (the Drv1 video shrank from 983 MB to 288 MB).
 Without ffmpeg they stay in OpenCV's `mp4v` format, which plays in VLC. `--keep-mp4v` skips the re-encode.
 GPU is picked automatically (CUDA → Apple MPS → CPU); override with `--device cpu|cuda:0|mps`.
 On a CPU-only machine the full Drv1 run takes several hours. Add `--det-stride 3` to run YOLO on every 3rd frame (lanes still run on every frame), or test a section first with `--start/--duration`.
+
+The output videos (`.mp4`) named below are not in this repo because they exceed GitHub's 100 MB file limit. The scripts regenerate them.
 
 ## Task 1: Racelogic camera (`drv1_detect_lanes.py`)
 
@@ -115,7 +117,8 @@ Output videos are written 1280 px wide by default to keep them manageable; use `
 
 ## Results on the supplied videos
 
-These are from running on an Apple-silicon Mac (MPS). Run times: YOLO + lanes on the 25-min Drv1 video, 63 min (~10 fps); Raspberry stabilisation, ~25 min; YOLO on the Raspberry video, ~30 min.
+These are from running on an Apple-silicon Mac (MPS). Run times: YOLO + lanes on the 25-min Drv1 video, 63 min (~10 fps); Raspberry stabilisation, ~25 min; YOLO on the Raspberry video, ~24 min.
+The `processing_s` of 196 s in `outputs/drv1/summary.json` is from a later re-run of the lane logic that reused the saved detections (`--detections-csv`).
 
 ### Task 1: Racelogic detections (unique ByteTrack IDs seen in ≥ 3 frames)
 
@@ -135,9 +138,9 @@ The street-light count includes every pole along the highway, because the open-v
 ### Task 1: lane position and lane changes
 
 The car spends most of the drive in lane 1, the left (slow) lane of a two-lane carriageway. The lane index is known for 99.5 % of frames.
-21 lane changes were logged (`outputs/drv1/lane_events.csv`). I reviewed each one by eye at t−2 s, t and t+2 s:
+21 lane changes were logged (`outputs/drv1/lane_events.csv`). Each one was checked against frames sampled at t−2 s, t and t+2 s:
 
-| # | Time | Direction | From → to | Method | Manual check |
+| # | Time | Direction | From → to | Method | Frame check |
 |---|---|---|---|---|---|
 | 1 | 00:15.60 | LEFT | ? → ? | marking-crossing | ✗ false positive: following a tanker on a bridge, no paint visible |
 | 2 | 01:08.84 | RIGHT | 1 → 2 | inferred-lane-index | ✓ |

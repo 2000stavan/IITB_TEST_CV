@@ -1,5 +1,5 @@
 {
-  "input": "/Users/stavandesai/Desktop/iitb_test/outputs/raspberry_new/stabilized.mp4",
+  "input": "outputs/raspberry/stabilized.mp4",
   "frames": 16575,
   "fps": 19.984,
   "start_frame": 0,
